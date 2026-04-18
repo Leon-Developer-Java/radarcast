@@ -1,0 +1,43 @@
+nohup: 忽略输入
+=== Step3: 统计每个小case的ZH得分 ===
+共 29484 个小case
+使用 32 核并行计算得分...
+得分已保存到 case_index_scored.csv
+
+得分统计:
+  min=0.000000, max=62.169691
+  mean=4.347296, median=0.483043
+
+=== Step4: 按score分布决定丢弃阈值 ===
+
+             区间       数量       占比
+         <0.001     8382   28.43%
+    0.001~0.005     1574    5.34%
+     0.005~0.01      631    2.14%
+      0.01~0.05     1262    4.28%
+      0.05~0.10      433    1.47%
+      0.10~0.20      743    2.52%
+      0.20~0.50     1769    6.00%
+          >0.50    14690   49.82%
+
+丢弃阈值: 0.001
+保留: 21,102 个小case
+丢弃: 8,382 个小case
+
+=== Step5: 计算训练采样权重 ===
+采样权重已写入 case_index_weighted.csv
+
+权重统计:
+  min=0.00000004, max=0.00015201
+  高score样本权重 / 低score样本权重 = 4146.4x
+
+训练时使用方式（PyTorch示例）:
+
+    from torch.utils.data import WeightedRandomSampler
+    weights = df['sample_weight'].values
+    sampler = WeightedRandomSampler(
+        weights=weights,
+        num_samples=len(weights),
+        replacement=True
+    )
+    
