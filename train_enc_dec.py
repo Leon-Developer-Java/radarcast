@@ -25,7 +25,7 @@ Output  (runs/enc_dec/<timestamp>/)
 ------
     best.pth                  ← best val checkpoint (saved whenever val improves)
     last.pth                  ← final epoch checkpoint
-    epoch_XXXX.pth            ← per-epoch checkpoint (controlled by SAVE_EVERY)
+    epoch_XXXX.pth            ← per-epoch checkpoint (saved every epoch)
     config.json               ← full experiment config
     metrics.csv               ← per-epoch metrics
     train.log                 ← plain-text log (tail-friendly)
@@ -101,16 +101,31 @@ class Config:
     # so effective 2D batch = BATCH_SIZE × Z (30).  B=8 → 240 "images" per step.
     # On A6000 with ~38 GB free, B=8 uses ~18-22 GB (fwd+bwd+optimiser).
     # If OOM persists, reduce to B=4.  After verifying stable, may try B=16.
-    BATCH_SIZE      = 8
+    BATCH_SIZE      = 16
     NUM_WORKERS     = 8
     MAX_EPOCHS      = 200
     LR              = 3e-4
     WEIGHT_DECAY    = 1e-5
     GRAD_CLIP       = 1.0
 
+    # ── Data filtering ────────────────────────────────────────────────
+    # Case-level: drop cases whose score is below this threshold.
+    # score=0 cases are entirely empty radar volumes; keeping them trains
+    # the model to output zeros (trivial-zero collapse).
+    MIN_CASE_SCORE  = 0.001
+    # Frame-level: drop individual frames whose ZH (channel 0) maximum
+    # value is below this threshold (after normalisation to [0,1]).
+    # 0.02 ≈ very weak precipitation; set to 0.0 to disable.
+    MIN_ZH_MAX      = 0.0
+
     # ── Loss ──────────────────────────────────────────────────────────
     LAMBDA_V        = 0.3
     LAMBDA_H        = 0.2
+    # Signal-aware pixel weighting: signal pixels (ZH > SIGNAL_THR) get
+    # SIGNAL_ALPHA × weight vs background.  Prevents trivial-zero collapse
+    # on sparse radar data.  Set SIGNAL_ALPHA=1.0 to disable.
+    SIGNAL_ALPHA    = 1.0
+    SIGNAL_THR      = 0.05
 
     # ── LR Scheduler ─────────────────────────────────────────────────
     LR_PATIENCE     = 8
@@ -141,7 +156,18 @@ CHANNEL_NAMES = ["ZH", "ZDR", "KDP", "RHOHV"]
 # ══════════════════════════════════════════════════════════════════════
 class RadarFrameDataset(Dataset):
     """
-    Expands a case-level DataFrame into individual radar frames.
+    Expands a case-level DataFrame into individual radar frames,
+    with two-stage filtering to remove empty/background frames:
+
+      Stage 1 (case level, fast):  drop cases whose score < min_case_score.
+          Cases with score ≈ 0 are entirely empty radar volumes; keeping
+          them teaches the model to output zeros (trivial-zero collapse).
+
+      Stage 2 (frame level, thorough):  after loading each npy file,
+          discard frames whose ZH (channel 0) maximum < min_zh_max.
+          This removes quiet frames at the edges of storm sequences.
+          Discarded frames are replaced by a random valid frame from the
+          same dataset to keep batch sizes uniform.
 
     Split must be done at *case* level (not frame level) before constructing
     this Dataset, to prevent temporal leakage between splits.
@@ -149,29 +175,71 @@ class RadarFrameDataset(Dataset):
     Returns Tensor (C, Z, H, W) = (4, 30, 128, 128), values in [0, 1].
     """
 
-    def __init__(self, df: pd.DataFrame, patch_dir: str,
-                 n_frames: int = 36, max_missing: int = 3):
+    def __init__(
+        self,
+        df:             pd.DataFrame,
+        patch_dir:      str,
+        n_frames:       int   = 36,
+        max_missing:    int   = 3,
+        min_case_score: float = 0.0,
+        min_zh_max:     float = 0.0,
+    ):
+        # ── Stage 1: case-level score filter ─────────────────────────────
+        n_before = len(df)
+        if min_case_score > 0.0 and "score" in df.columns:
+            df = df[df["score"].astype(float) >= min_case_score]
         df = df[df["missing_frames"].astype(int) <= max_missing].reset_index(drop=True)
+        n_after = len(df)
+
         ts_cols = [f"t{i:02d}" for i in range(n_frames)]
         self.records: list[str] = []
         for _, row in df.iterrows():
             ri, ci = int(row["ri"]), int(row["ci"])
             for col in ts_cols:
+                # Timestamp may be read as float64 by pandas (e.g. 20250815122400.0);
+                # cast to int then str to strip the ".0" suffix.
+                ts = str(int(float(row[col])))
+                # File naming: timestamp_rRRR_cCCC.npy  (3-digit zero-padded ri/ci)
                 self.records.append(
-                    os.path.join(patch_dir, f"{row[col]}_r{ri}_c{ci}.npy")
+                    os.path.join(patch_dir, f"{ts}_r{ri:03d}_c{ci:03d}.npy")
                 )
-        self._zero: torch.Tensor | None = None
+
+        self.min_zh_max    = min_zh_max
+        self._n_cases_raw  = n_before
+        self._n_cases_kept = n_after
+        self._rng          = np.random.default_rng(42)
+
+        # Quick existence check on first 5 records (logs path correctness at startup)
+        self._sample_records = self.records[:5] if self.records else []
 
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, idx: int) -> torch.Tensor:
+    def _load(self, path: str) -> torch.Tensor | None:
+        """Load npy → float32 tensor.  Returns None if file missing."""
         try:
-            return torch.from_numpy(np.load(self.records[idx]).astype(np.float32))
+            arr = np.load(path).astype(np.float32)   # (C, 30, H, W)
+            return torch.from_numpy(arr)
         except Exception:
-            if self._zero is None:
-                self._zero = torch.zeros(CFG.IN_CH, 30, 128, 128)
-            return self._zero
+            return None
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        t = self._load(self.records[idx])
+
+        # ── Stage 2: frame-level ZH filter ───────────────────────────────
+        # If this frame has no signal, pick a random replacement from the
+        # dataset rather than returning a useless zero tensor.
+        if t is None or (self.min_zh_max > 0.0 and float(t[0].max()) < self.min_zh_max):
+            # Random replacement — try up to 8 times to find a valid frame
+            for _ in range(8):
+                alt_idx = int(self._rng.integers(0, len(self.records)))
+                t2 = self._load(self.records[alt_idx])
+                if t2 is not None and float(t2[0].max()) >= self.min_zh_max:
+                    return t2
+            # Fallback: return zeros (should be rare after case-score filter)
+            return torch.zeros(CFG.IN_CH, 30, 128, 128)
+
+        return t
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -201,11 +269,12 @@ class EarlyStopping:
         self.best_loss = float("inf")
         self.counter   = 0
 
-    def step(self, val_loss: float, model: nn.Module) -> bool:
+    def step(self, val_loss: float, model: nn.Module, epoch: int) -> bool:
         if val_loss < self.best_loss - self.min_delta:
             self.best_loss = val_loss
             self.counter   = 0
-            torch.save(model.state_dict(), self.ckpt_path)
+            torch.save({"epoch": epoch, "val_loss": val_loss,
+                        "model": model.state_dict()}, self.ckpt_path)
             return False
         self.counter += 1
         return self.counter >= self.patience
@@ -290,48 +359,94 @@ def _plot_reconstruction(model: nn.Module, loader: DataLoader,
                          epoch: int, z_levels: list,
                          channel: int = 0, split: str = "val") -> str:
     """
-    Save input vs reconstructed comparison for one sample from `loader`.
-    Rows = Z levels, Cols = [Input, Reconstructed, Difference].
+    Save reconstruction comparison for one sample from `loader`.
+
+    Layout (two panels stacked vertically):
+      Panel A — Z-Max Composite (max across all 30 Z-levels):
+                [Input max-Z | Reconstructed max-Z | |Diff| max-Z]
+      Panel B — All 30 Z-levels side-by-side grid (6 cols × 5 rows):
+                each cell = [Input | Recon] pair for one Z level
     """
     model.eval()
     with torch.no_grad():
         x     = next(iter(loader))[:1].to(device)
         recon = model(x)
 
-    x_np  = x.cpu().numpy()[0]
+    x_np  = x.cpu().numpy()[0]        # (C, Z, H, W)
     r_np  = recon.cpu().numpy()[0]
-    nz    = len(z_levels)
     ch    = channel
     cname = CHANNEL_NAMES[ch] if ch < len(CHANNEL_NAMES) else f"CH{ch}"
 
-    fig, axes = plt.subplots(nz, 3, figsize=(13, 3.8 * nz), squeeze=False)
-    fig.suptitle(
-        f"Reconstruction — {cname}  |  {split.capitalize()} Split  |  Epoch {epoch}",
-        fontsize=13, fontweight="bold",
-    )
+    zh_inp  = x_np[ch]   # (30, H, W)
+    zh_rec  = r_np[ch]
 
-    for row, z in enumerate(z_levels):
-        inp  = x_np[ch, z]
-        rec  = r_np[ch, z]
-        diff = np.abs(inp - rec)
-        vmin = min(inp.min(), rec.min())
-        vmax = max(inp.max(), rec.max())
+    # ── Panel A: Z-Max composite ─────────────────────────────────────────
+    inp_max  = zh_inp.max(axis=0)   # (H, W)
+    rec_max  = zh_rec.max(axis=0)
+    diff_max = np.abs(inp_max - rec_max)
+    vmax_a   = max(inp_max.max(), rec_max.max(), 1e-6)
 
-        for col, (data, title, cmap, mn, mx) in enumerate([
-            (inp,  f"Input   Z={z}",         "jet", vmin, vmax),
-            (rec,  f"Reconstructed   Z={z}", "jet", vmin, vmax),
-            (diff, f"|Diff|   Z={z}",        "hot", 0,    diff.max()),
-        ]):
-            im = axes[row, col].imshow(data, vmin=mn, vmax=mx,
-                                       cmap=cmap, origin="lower")
-            axes[row, col].set_title(title, fontsize=10)
-            axes[row, col].axis("off")
-            plt.colorbar(im, ax=axes[row, col], fraction=0.046, pad=0.04)
+    mae  = float(np.abs(zh_rec - zh_inp).mean())
+    rmse = float(np.sqrt(((zh_rec - zh_inp) ** 2).mean()))
+    title = (f"Epoch {epoch}  |  {split.capitalize()} Split  |  {cname}  "
+             f"|  MAE={mae:.5f}  RMSE={rmse:.5f}")
 
-    plt.tight_layout()
+    # ── Panel B: all 30 Z-levels ─────────────────────────────────────────
+    N_Z   = zh_inp.shape[0]   # 30
+    COLS  = 6                  # Z-levels per row
+    ROWS  = N_Z // COLS        # 5
+
+    fig = plt.figure(figsize=(20, 4 + ROWS * 3.8))
+    fig.suptitle(title, fontsize=11, fontweight="bold")
+
+    # GridSpec: 1 row for Panel A + ROWS rows for Panel B
+    from matplotlib.gridspec import GridSpec
+    gs = GridSpec(1 + ROWS, COLS * 2, figure=fig,
+                  height_ratios=[1.6] + [1.0] * ROWS,
+                  hspace=0.45, wspace=0.08)
+
+    # -- Panel A (spans full width, 3 cells centred) ----------------------
+    ax_a0 = fig.add_subplot(gs[0, 0:COLS*2//3 - COLS*2//3 % 1])  # fallback below
+    # Simpler: just use 3 evenly-spaced columns from full-width row
+    ax_a = []
+    col_step = (COLS * 2) // 3
+    for i in range(3):
+        ax_a.append(fig.add_subplot(gs[0, i*col_step : (i+1)*col_step]))
+
+    im0 = ax_a[0].imshow(inp_max,  vmin=0, vmax=vmax_a, cmap="jet", origin="lower")
+    ax_a[0].set_title(f"{cname} Input — Z-Max Composite", fontsize=10)
+    plt.colorbar(im0, ax=ax_a[0], fraction=0.046, pad=0.04).set_label("Norm ZH", fontsize=8)
+
+    im1 = ax_a[1].imshow(rec_max,  vmin=0, vmax=vmax_a, cmap="jet", origin="lower")
+    ax_a[1].set_title(f"{cname} Reconstructed — Z-Max Composite", fontsize=10)
+    plt.colorbar(im1, ax=ax_a[1], fraction=0.046, pad=0.04).set_label("Norm ZH", fontsize=8)
+
+    im2 = ax_a[2].imshow(diff_max, vmin=0, vmax=max(diff_max.max(), 1e-6),
+                          cmap="hot", origin="lower")
+    ax_a[2].set_title(f"|Diff| — Z-Max Composite", fontsize=10)
+    plt.colorbar(im2, ax=ax_a[2], fraction=0.046, pad=0.04).set_label("|Δ ZH|", fontsize=8)
+    for ax in ax_a:
+        ax.axis("off")
+
+    # -- Panel B: individual Z-level grid ---------------------------------
+    vmax_b = max(zh_inp.max(), zh_rec.max(), 1e-6)
+    for z in range(N_Z):
+        row_b = 1 + z // COLS
+        col_b = z %  COLS
+        ax_i  = fig.add_subplot(gs[row_b, col_b * 2])
+        ax_r  = fig.add_subplot(gs[row_b, col_b * 2 + 1])
+
+        ax_i.imshow(zh_inp[z], vmin=0, vmax=vmax_b, cmap="jet", origin="lower")
+        ax_r.imshow(zh_rec[z], vmin=0, vmax=vmax_b, cmap="jet", origin="lower")
+
+        ax_i.set_title(f"In Z={z:02d}", fontsize=7)
+        ax_r.set_title(f"Rc Z={z:02d}", fontsize=7)
+        ax_i.axis("off")
+        ax_r.axis("off")
+
     fname = f"recon_epoch_{epoch:04d}.png"
     path  = os.path.join(run_dir, fname)
-    plt.savefig(path, dpi=120, bbox_inches="tight")
+    plt.savefig(path, dpi=100, bbox_inches="tight")
     plt.close()
     return path
 
@@ -462,12 +577,52 @@ def main():
     logger.info(f"  Test cases   : {len(df_test):,}  ({cfg.TEST_RATIO:.0%})")
 
     logger.info("  Building frame index ...")
-    ds_train = RadarFrameDataset(df_train, cfg.PATCH_DIR, cfg.N_FRAMES, cfg.MAX_MISSING)
-    ds_val   = RadarFrameDataset(df_val,   cfg.PATCH_DIR, cfg.N_FRAMES, cfg.MAX_MISSING)
-    ds_test  = RadarFrameDataset(df_test,  cfg.PATCH_DIR, cfg.N_FRAMES, cfg.MAX_MISSING)
+    logger.info(f"  Data filters : MIN_CASE_SCORE={cfg.MIN_CASE_SCORE}  "
+                f"MIN_ZH_MAX={cfg.MIN_ZH_MAX}")
+    ds_train = RadarFrameDataset(
+        df_train, cfg.PATCH_DIR, cfg.N_FRAMES, cfg.MAX_MISSING,
+        min_case_score=cfg.MIN_CASE_SCORE, min_zh_max=cfg.MIN_ZH_MAX,
+    )
+    ds_val = RadarFrameDataset(
+        df_val, cfg.PATCH_DIR, cfg.N_FRAMES, cfg.MAX_MISSING,
+        min_case_score=cfg.MIN_CASE_SCORE, min_zh_max=cfg.MIN_ZH_MAX,
+    )
+    ds_test = RadarFrameDataset(
+        df_test, cfg.PATCH_DIR, cfg.N_FRAMES, cfg.MAX_MISSING,
+        min_case_score=cfg.MIN_CASE_SCORE, min_zh_max=cfg.MIN_ZH_MAX,
+    )
+    logger.info(f"  Train cases  : {ds_train._n_cases_raw:,} raw → "
+                f"{ds_train._n_cases_kept:,} after score filter")
     logger.info(f"  Train frames : {len(ds_train):,}")
     logger.info(f"  Val frames   : {len(ds_val):,}")
     logger.info(f"  Test frames  : {len(ds_test):,}  (held-out, evaluated after training)")
+
+    # ── File path sanity check ────────────────────────────────────────────
+    # Verify the first 8 train records exist on disk, log their paths,
+    # and load one to print per-channel stats — confirms correct naming format.
+    logger.info("\n[File Path Sanity Check]")
+    sample_paths = ds_train._sample_records
+    n_exist = 0
+    for p in sample_paths:
+        exists = os.path.isfile(p)
+        n_exist += int(exists)
+        logger.info(f"  {'✓ EXISTS' if exists else '✗ MISSING'} : {p}")
+
+    if n_exist == 0 and len(sample_paths) > 0:
+        logger.warning("  !! ALL sample files missing — check patch_dir and naming format !!")
+    elif n_exist == len(sample_paths):
+        # Load the first file and print ZH statistics
+        try:
+            arr = np.load(sample_paths[0]).astype(np.float32)   # (C, Z, H, W)
+            logger.info(f"\n  First file loaded: shape={arr.shape}  dtype={arr.dtype}")
+            for ch, name in enumerate(["ZH", "ZDR", "KDP", "RHOHV"]):
+                ch_max   = arr[ch].max()
+                ch_mean  = arr[ch].mean()
+                nonzero  = (arr[ch] > 0).sum() / arr[ch].size
+                logger.info(f"    {name:6s}  max={ch_max:.4f}  mean={ch_mean:.6f}"
+                            f"  nonzero_frac={nonzero:.3f}")
+        except Exception as e:
+            logger.warning(f"  Could not load sample file: {e}")
 
     pw = cfg.NUM_WORKERS > 0
     kw = dict(num_workers=cfg.NUM_WORKERS, pin_memory=True, persistent_workers=pw)
@@ -497,11 +652,18 @@ def main():
     _log_architecture(logger, cfg)
 
     # ── Loss ──────────────────────────────────────────────────────────
-    criterion = RadarLoss(lambda_v=cfg.LAMBDA_V, lambda_h=cfg.LAMBDA_H).to(device)
+    criterion = RadarLoss(
+        lambda_v=cfg.LAMBDA_V,
+        lambda_h=cfg.LAMBDA_H,
+        signal_alpha=cfg.SIGNAL_ALPHA,
+        signal_thr=cfg.SIGNAL_THR,
+    ).to(device)
     logger.info("\n[Loss Function]")
-    logger.info(f"  L = L1_pixel")
+    logger.info(f"  L = L1_signal_weighted (alpha={cfg.SIGNAL_ALPHA}, thr={cfg.SIGNAL_THR})")
     logger.info(f"    + {cfg.LAMBDA_V} × L_vertical_grad   (finite diff along Z axis)")
     logger.info(f"    + {cfg.LAMBDA_H} × L_horizontal_grad (finite diff along H,W axes)")
+    logger.info(f"  Signal pixels (ZH>{cfg.SIGNAL_THR}) carry {cfg.SIGNAL_ALPHA}× weight"
+                f" → prevents trivial-zero collapse on sparse radar data")
 
     # ── Optimiser ─────────────────────────────────────────────────────
     optimiser = AdamW(model.parameters(), lr=cfg.LR, weight_decay=cfg.WEIGHT_DECAY)
@@ -519,8 +681,7 @@ def main():
     logger.info(f"  patience={cfg.ES_PATIENCE}  min_delta={cfg.ES_MIN_DELTA}")
     logger.info(f"  Checkpoint strategy :")
     logger.info(f"    best.pth          ← saved whenever val_loss improves")
-    logger.info(f"    epoch_XXXX.pth    ← saved every {cfg.SAVE_EVERY} epochs "
-                f"(in checkpoints/)")
+    logger.info(f"    epoch_XXXX.pth    ← saved every epoch (in checkpoints/)")
     logger.info(f"    last.pth          ← saved after final epoch")
 
     # ── Save config ───────────────────────────────────────────────────
@@ -535,6 +696,11 @@ def main():
     })
     with open(os.path.join(run_dir, "config.json"), "w") as f:
         json.dump(cfg_dict, f, indent=2, default=str)
+
+    # ── Print config to log ───────────────────────────────────────────────
+    logger.info("\n[Config]")
+    for k, v in cfg_dict.items():
+        logger.info(f"  {k:<22} = {v}")
 
     # ── History & CSV ─────────────────────────────────────────────────
     early_stop = EarlyStopping(cfg.ES_PATIENCE, cfg.ES_MIN_DELTA, ckpt_best)
@@ -589,13 +755,13 @@ def main():
 
         # ── Early stopping ───────────────────────────────────────────
         prev_best = early_stop.best_loss
-        stopped   = early_stop.step(va["loss"], model)
+        stopped   = early_stop.step(va["loss"], model, epoch)
         is_best   = early_stop.best_loss < prev_best
 
-        # ── Periodic checkpoint ──────────────────────────────────────
-        if cfg.SAVE_EVERY > 0 and epoch % cfg.SAVE_EVERY == 0:
-            cp = os.path.join(ckpt_dir, f"epoch_{epoch:04d}.pth")
-            torch.save(model.state_dict(), cp)
+        # ── Per-epoch checkpoint (every epoch) ───────────────────────
+        cp = os.path.join(ckpt_dir, f"epoch_{epoch:04d}.pth")
+        torch.save({"epoch": epoch, "val_loss": va["loss"],
+                    "model": model.state_dict()}, cp)
 
         # ── CSV ───────────────────────────────────────────────────────
         with open(csv_path, "a", newline="", encoding="utf-8") as f:
@@ -641,10 +807,14 @@ def main():
     # ── Post-training: test set evaluation ───────────────────────────
     total_time = time.time() - t_start
     best_epoch = int(np.argmin(history["val_loss"])) + 1
-    torch.save(model.state_dict(), ckpt_last)
+    best_val   = min(history["val_loss"])
+    torch.save({"epoch": history["epoch"][-1], "val_loss": history["val_loss"][-1],
+                "model": model.state_dict()}, ckpt_last)
 
     logger.info("\n[Test Set Evaluation]  (loading best.pth)")
-    model.load_state_dict(torch.load(ckpt_best, map_location=device))
+    logger.info(f"  best.pth  →  epoch={best_epoch}  val_loss={best_val:.6f}")
+    ckpt = torch.load(ckpt_best, map_location=device)
+    model.load_state_dict(ckpt["model"] if isinstance(ckpt, dict) else ckpt)
     test_m = run_epoch(model, loader_test, criterion, None,
                        device, cfg, False, 0, logger, "test")
     logger.info(

@@ -11,7 +11,18 @@
         "usedAt": 1776064557634,
         "industryId": "all"
       }
+    ],
+    "21c0b56301ce4419931d7cfe91af2439": [
+      {
+        "expertId": "AiEngineer",
+        "name": "深网网",
+        "profession": "AI工程师",
+        "avatarUrl": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/experts/avatars/02-Engineering/AiEngineer/AiEngineer.png",
+        "promptUrl": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/experts/experts/02-Engineering/AiEngineer/AiEngineer_zh.md",
+        "usedAt": 1776660138239,
+        "industryId": "all"
+      }
     ]
   },
-  "lastUpdated": 1776066850091
+  "lastUpdated": 1776660439371
 }
