@@ -25,7 +25,7 @@ OUTPUT_DIR  = "bias_analysis"
 BASE_DIM    = 32
 DEVICE      = "cuda" if torch.cuda.is_available() else "cpu"
 SIGNAL_THR  = 0.02      # 信号区域阈值
-N_SAMPLES   = 10000       # 分析多少帧（太多太慢）
+N_SAMPLES   = 300000       # 分析多少帧（太多太慢）
 CHANNEL_NAMES = ["ZH", "ZDR", "KDP", "RHOHV"]
 # ══════════════════════════════════════════════════════
 

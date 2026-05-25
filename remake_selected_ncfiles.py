@@ -1,7 +1,7 @@
 import numpy as np
 
 RANKING_FILE = "signal_ranking.txt"
-NC_DIR = "D:\PHD.雷达外推\data_NORCN"  # nc文件所在目录
+NC_DIR = "/data/zoucong/NORCN"  # nc文件所在目录
 EXTEND_FRAMES = 18
 
 # 读取ranking
